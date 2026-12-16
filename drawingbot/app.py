@@ -33,6 +33,8 @@ class App(tk.Tk):
         self._plan_seq = 0
         self._plan_busy = False
         self._plan_pending = None
+        self._plan_job = None  # after() id for debounced replan
+        self._plan_cache = {}  # (path, style, quality) -> result tuple
         self._orig_photo = None
         self._plan_photo = None
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -77,9 +79,11 @@ class App(tk.Tk):
                 options, textvariable=variable, values=values,
                 state="readonly")
             combo.grid(row=row, column=1, sticky="ew")
-            combo.bind(
-                "<<ComboboxSelected>>",
-                lambda event: self._replan())
+            # Speed only affects drawing execution — never re-plan for it.
+            if label in ("Style", "Quality"):
+                combo.bind(
+                    "<<ComboboxSelected>>",
+                    lambda event: self._schedule_replan())
         options.columnconfigure(1, weight=1)
 
         buttons = ttk.Frame(self)
@@ -199,15 +203,32 @@ class App(tk.Tk):
             self._show_message("Error", f"Cannot open image:\n{exc}")
             return
         self.image_path = path
+        self._plan_cache.clear()
         image.thumbnail((520, 340))
         self._orig_photo = ImageTk.PhotoImage(image)
         self.original_view.config(image=self._orig_photo, text="")
         self._plan_photo = self._orig_photo
         self.preview.config(image=self._plan_photo, text="")
         self.notebook.select(self.tab_preview)
-        self._replan()
+        self.status_l.config(text="Planning strokes…")
+        self._schedule_replan()
+
+    def _schedule_replan(self):
+        """Debounce style/quality changes so rapid switching stays responsive."""
+        if self._plan_job is not None:
+            try:
+                self.after_cancel(self._plan_job)
+            except Exception:
+                pass
+            self._plan_job = None
+        if not self.image_path:
+            return
+        self.status_l.config(text="Updating plan…")
+        # Short delay coalesces multiple combo changes into one plan job
+        self._plan_job = self.after(280, self._replan)
 
     def _replan(self):
+        self._plan_job = None
         if not self.image_path:
             return
         self._plan_pending = (
@@ -219,12 +240,32 @@ class App(tk.Tk):
             return
         path, style, quality = self._plan_pending
         self._plan_pending = None
+        cache_key = (path, style, quality)
+
+        # Serve from cache instantly — no lag when revisiting a setting
+        cached = self._plan_cache.get(cache_key)
+        if cached is not None:
+            strokes, dimensions, preview, total_points, color_count = cached
+            self._plan_seq += 1
+            self.strokes = strokes
+            self.stroke_dim = dimensions
+            self._plan_photo = ImageTk.PhotoImage(preview)
+            self.preview.config(image=self._plan_photo, text="")
+            self.info_l.config(
+                text=f"{color_count} colors  •  "
+                f"{len(strokes):,} strokes  •  "
+                f"{total_points:,} points  •  "
+                f"{dimensions[0]}×{dimensions[1]} px")
+            self.status_l.config(text="Ready — click Start Drawing.")
+            if not (self.robot and self.robot.is_alive()):
+                self.b_start.config(state="normal")
+            return
+
         self._plan_seq += 1
         seq = self._plan_seq
         self._plan_busy = True
         self.status_l.config(text="Analysing photo and matching colors…")
         self.b_start.config(state="disabled")
-        self.update_idletasks()
 
         def worker():
             try:
@@ -233,9 +274,10 @@ class App(tk.Tk):
                     strokes, *dimensions, max_size=(520, 340))
                 total_points = sum(len(s[1]) for s in strokes)
                 used_colors = {s[2] for s in strokes if len(s) >= 3}
+                color_count = len(used_colors)
                 self.q.put((
                     "planned", seq, strokes, dimensions, preview,
-                    total_points, len(used_colors)))
+                    total_points, color_count, cache_key))
             except Exception as exc:
                 self.q.put(("plan_error", seq, str(exc)))
 
@@ -348,7 +390,14 @@ class App(tk.Tk):
                     if message[1] == self._plan_seq:
                         if kind == "planned":
                             (_, _, strokes, dimensions, preview,
-                             total, color_count) = message
+                             total, color_count, cache_key) = message
+                            # Cache for instant style/quality switching later
+                            self._plan_cache[cache_key] = (
+                                strokes, dimensions, preview, total, color_count)
+                            # Bound cache size (keep most recent settings)
+                            if len(self._plan_cache) > 12:
+                                oldest = next(iter(self._plan_cache))
+                                self._plan_cache.pop(oldest, None)
                             self.strokes = strokes
                             self.stroke_dim = dimensions
                             self._plan_photo = ImageTk.PhotoImage(preview)
